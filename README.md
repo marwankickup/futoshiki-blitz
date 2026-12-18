@@ -11,16 +11,23 @@ A fast Futoshiki solver for the make.fun bounty
 
 `main.py` reads a batch of Futoshiki puzzles (grid size 4–8, up to 32
 puzzles) from the input file and writes each solved grid to the output
-file. Every cell keeps its possible values as a bitmask, and a work stack
-drives constraint propagation:
+file. Every cell keeps its possible values as a bitmask, and a counter
+array tracks how many cells of each row/column can still take each value.
+A work stack drives constraint propagation:
 
 - a cell reduced to a single value removes that value from its row and
   column;
 - each inequality `a < b` trims `a` to values below the largest value
   still possible for `b`, and `b` to values above the smallest value
   still possible for `a`, so bounds travel through empty cells and along
-  inequality chains.
+  inequality chains;
+- a value left in exactly one cell of a row/column is forced there
+  (hidden single), and a naked pair removes its two values from the rest
+  of its unit.
 
-Once propagation settles, search branches on the cell with the fewest
-remaining values (MRV), copying the masks, until every grid is solved.
-Only the Python standard library is used.
+Search branches on the cell with the fewest remaining values (MRV, ties
+by dynamic degree), or on a hidden pair when no cell has only two values
+left, trying least-constraining values first. A node-capped restart
+ladder with puzzle-seeded randomisation guards against pathological
+puzzles while staying deterministic. Only the Python standard library is
+used.
