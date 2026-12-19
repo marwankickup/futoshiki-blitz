@@ -1,588 +1,393 @@
-import os
-import sys
+import gc, os, sys
 
 # Futoshiki solver: bitmask domains with queue-driven propagation.
-# Domains are small ints (bit v-1 = value v possible). posm[unit*n+v] is the
-# bitmask of positions in the unit whose domain still contains v, which gives
-# O(1) hidden-single detection and targeted singleton elimination. Inequality
-# bounds propagate through a work queue keyed on per-cell (min,max) changes.
-# Search branches dom/deg (fewest candidates per open degree) with a restart
-# ladder; naked/hidden pairs run when no binary cell exists.
+# posm[unit*n+v] is the bitmask of positions in the unit whose domain still
+# contains v, giving O(1) hidden-single detection and targeted singleton
+# elimination. Inequality bounds propagate through a work queue keyed on
+# per-cell (min,max) changes. Search branches dom/wdeg (fewest candidates
+# per conflict-weighted degree) with least-constraining value order; naked
+# pairs run once at the root. If a search
+# attempt exceeds its node budget, root probing (failed-literal tests on
+# binary cells) runs before the final attempt.
 
-_ctx_cache = {}
-PC = [bin(i).count('1') for i in range(256)]
-BITV = [0] * 256
-BL = [0] * 256
-for _v in range(8):
-    BITV[1 << _v] = _v
-for _i in range(256):
-    BL[_i] = _i.bit_length()
-SIG = [0] * 256
-HI = [0] * 256
-LO = [0] * 256
-for _i in range(1, 256):
-    HI[_i] = BL[_i] - 1
-    LO[_i] = BITV[_i & -_i]
-    SIG[_i] = BL[_i] * 16 + LO[_i]
+gc.disable()
+
+PC = bytes(map(int.bit_count, range(256)))
+SIG = bytes((i.bit_length() - 1) * 8 + (i & -i).bit_length() - 1 if i else 0 for i in range(256))
+BV = bytes(SIG[i] // 9 if i and not i & (i - 1) else 0 for i in range(256))
+
+CTX = {}
 
 
 def _ctx(n):
-    c = _ctx_cache.get(n)
-    if c is not None:
-        return c
-    nf = n * n
-    units = []
-    cell_row = []
-    cell_col = []
-    for i in range(nf):
-        r, cc = divmod(i, n)
-        cell_row.append(r)
-        cell_col.append(cc)
-    for r in range(n):
-        units.append([r * n + x for x in range(n)])
-    for cc in range(n):
-        units.append([x * n + cc for x in range(n)])
-    c = (units, cell_row, cell_col)
-    _ctx_cache[n] = c
+    c = CTX.get(n)
+    if c is None:
+        nf = n * n
+        row = bytes(i // n for i in range(nf))
+        col = bytes(i % n for i in range(nf))
+        units = tuple(tuple(r * n + x for x in range(n)) for r in range(n))
+        units += tuple(tuple(x * n + cc for x in range(n)) for cc in range(n))
+        below = tuple((1 << h) - 1 for h in range(n))
+        full = (1 << n) - 1
+        above = tuple(full ^ ((1 << (lo + 1)) - 1) for lo in range(n))
+        info = tuple((row[i], col[i], row[i] * n, (n + col[i]) * n, ~(1 << col[i]), ~(1 << row[i])) for i in range(nf))
+        c = (row, col, units, below, above, info)
+        CTX[n] = c
     return c
 
 
-def solve_puzzle(n, givens, ineqs, pairs_gate='minpc3', branch_mode='domdeg', probe_pc=99, restarts=True):
-    units, cell_row, cell_col = _ctx(n)
+_RESTART = object()
+
+
+def _propagate(dom, posm, stack0, assign0, pairs_on, P, narrow0=()):
+    n, nf, adj, INFO, UNITS, BELOW, ABOVE, fail = P
+    inq = bytearray(nf)
+    st = []
+    for i in stack0:
+        if not inq[i]:
+            st.append(i)
+            inq[i] = 1
+    asg = assign0
+    sig_seen = [-1] * nf
+    pc = PC
+    bv = BV
+    sig = SIG
+
+    def narrow(cell, nd, dom=dom, posm=posm, st=st, asg=asg, inq=inq,
+               sig_seen=sig_seen, info=INFO, pc=PC, bv=BV, sig=SIG, fail=fail, n=n):
+        d = dom[cell]
+        if nd == d:
+            return True
+        if nd == 0:
+            return False
+        removed = d & ~nd
+        dom[cell] = nd
+        r, c, ru, cu, cbit, rbit = info[cell]
+        m = removed
+        while m:
+            b = m & -m
+            m ^= b
+            v = bv[b]
+            k = ru + v
+            pm = posm[k] & cbit
+            posm[k] = pm
+            cnt = pc[pm]
+            if cnt == 0:
+                fail[0] = r
+                return False
+            if cnt == 1:
+                asg.append((ru + bv[pm & -pm], b, r))
+            k = cu + v
+            pm = posm[k] & rbit
+            posm[k] = pm
+            cnt = pc[pm]
+            if cnt == 0:
+                fail[0] = n + c
+                return False
+            if cnt == 1:
+                asg.append((bv[pm & -pm] * n + c, b, n + c))
+        if sig[nd] != sig_seen[cell] and not inq[cell]:
+            st.append(cell)
+            inq[cell] = 1
+        return True
+
+    def hall():
+        changed = False
+        for u in range(2 * n):
+            cells = UNITS[u]
+            seen = []
+            for cell in cells:
+                d = dom[cell]
+                if pc[d] == 2:
+                    if d in seen:
+                        for cell2 in cells:
+                            d2 = dom[cell2]
+                            if d2 != d and d2 & d:
+                                if not narrow(cell2, d2 & ~d):
+                                    return None
+                                changed = True
+                    else:
+                        seen.append(d)
+        return changed
+
+    for cell, nd in narrow0:
+        if not narrow(cell, nd):
+            return False
+    while True:
+        while asg or st:
+            while asg:
+                cell, bit, unit = asg.pop()
+                d = dom[cell]
+                if d == bit:
+                    continue
+                if not d & bit:
+                    fail[0] = unit
+                    return False
+                if not narrow(cell, bit):
+                    return False
+            if not st:
+                break
+            i = st.pop()
+            inq[i] = 0
+            d = dom[i]
+            if d == 0:
+                return False
+            if d & (d - 1) == 0:
+                r, c, ru, cu, cbit, rbit = INFO[i]
+                v = bv[d]
+                for base, nbit, unit, is_row in ((ru, cbit, r, 1), (cu, rbit, n + c, 0)):
+                    pm = posm[base + v] & nbit
+                    while pm:
+                        b = pm & -pm
+                        pm ^= b
+                        p = base + bv[b] if is_row else bv[b] * n + c
+                        pd = dom[p] & ~d
+                        if pd == 0:
+                            fail[0] = unit
+                            return False
+                        dom[p] = pd
+                        posm[base + v] &= ~b
+                        prow, pcol, pru, pcu, pcbit, prbit = INFO[p]
+                        if is_row:
+                            k = pcu + v
+                            pm2 = posm[k] & prbit
+                            posm[k] = pm2
+                            cnt = pc[pm2]
+                            if cnt == 0:
+                                fail[0] = n + pcol
+                                return False
+                            if cnt == 1:
+                                asg.append((bv[pm2 & -pm2] * n + pcol, d, n + pcol))
+                        else:
+                            k = pru + v
+                            pm2 = posm[k] & pcbit
+                            posm[k] = pm2
+                            cnt = pc[pm2]
+                            if cnt == 0:
+                                fail[0] = prow
+                                return False
+                            if cnt == 1:
+                                asg.append((pru + bv[pm2 & -pm2], d, prow))
+                        if sig[pd] != sig_seen[p] and not inq[p]:
+                            st.append(p)
+                            inq[p] = 1
+            s = sig[d]
+            if s != sig_seen[i]:
+                sig_seen[i] = s
+                ab = ABOVE[bv[d & -d]]
+                be = BELOW[d.bit_length() - 1]
+                for j, k, smaller in adj[i]:
+                    dj = dom[j]
+                    nj = dj & (ab if smaller else be)
+                    if nj != dj:
+                        if nj == 0:
+                            fail[0] = 2 * n + k
+                            return False
+                        if not narrow(j, nj):
+                            return False
+        if not pairs_on:
+            return True
+        else:
+            solved = True
+            for d in dom:
+                if pc[d] > 1:
+                    solved = False
+                    break
+            if solved:
+                return True
+        r = hall()
+        if r is None:
+            return False
+        if not r:
+            return True
+
+
+def _search(dom, posm, stack0, assign0, S):
+    n, nf, ROW, COL, INFO, adj, wu, we, fail, budget, attempt_nodes, P = S
+    attempt_nodes[0] += 1
+    if attempt_nodes[0] > budget[0]:
+        return _RESTART
+    if stack0 or assign0:
+        if not _propagate(dom, posm, stack0, assign0, False, P):
+            f = fail[0]
+            if f < 2 * n:
+                wu[f] += 1
+            else:
+                we[f - 2 * n] += 1
+            return None
+    pcs = list(map(PC.__getitem__, dom))
+    best = -1
+    bpc = 1
+    bdeg = 1
+    for i in range(nf):
+        pc = pcs[i]
+        if pc > 1:
+            deg = wu[ROW[i]] + wu[n + COL[i]]
+            for j, k, _s in adj[i]:
+                if pcs[j] > 1:
+                    deg += we[k]
+            if best < 0 or pc * bdeg < bpc * deg:
+                bpc = pc
+                bdeg = deg
+                best = i
+    if best < 0:
+        return dom
+    r, c, ru, cu, cbit, rbit = INFO[best]
+    scored = []
+    d = dom[best]
+    while d:
+        b = d & -d
+        d ^= b
+        v = BV[b]
+        scored.append((PC[posm[ru + v]] + PC[posm[cu + v]], b))
+    scored.sort()
+    last = len(scored) - 1
+    for idx in range(len(scored)):
+        bit = scored[idx][1]
+        if idx == last:
+            return _search(dom, posm, (), [(best, bit, r)], S)
+        sol = _search(dom[:], posm[:], (), [(best, bit, r)], S)
+        if sol is not None:
+            return sol
+    return None
+
+
+def _probe(dom, posm, P, S):
+    n, nf = P[0], P[1]
+    ROW = S[2]
+    fail = P[8]
+    wu, we = S[7], S[8]
+    changed = True
+    while changed:
+        changed = False
+        for i in range(nf):
+            d = dom[i]
+            if PC[d] != 2:
+                continue
+            fails = []
+            dd = d
+            while dd:
+                b = dd & -dd
+                dd ^= b
+                if not _propagate(dom[:], posm[:], (), [(i, b, ROW[i])], False, P):
+                    f = fail[0]
+                    if f < 2 * n:
+                        wu[f] += 1
+                    else:
+                        we[f - 2 * n] += 1
+                    fails.append(b)
+            if len(fails) == 2:
+                return False
+            if fails:
+                if not _propagate(dom, posm, (), [], False, P, [(i, d & ~fails[0])]):
+                    return False
+                changed = True
+    return True
+
+
+def solve_puzzle(n, givens, ineqs):
+    ROW, COL, UNITS, BELOW, ABOVE, INFO = _ctx(n)
     nf = n * n
     full = (1 << n) - 1
-    ineqp = [[] for _ in range(nf)]
-    for _k, (a, b) in enumerate(ineqs):
-        ineqp[a].append((b, True, _k))
-        ineqp[b].append((a, False, _k))
-    w_unit = [1] * (2 * n)
-    w_ineq = [1] * len(ineqs)
+    adj = [[] for _ in range(nf)]
+    for k, (a, b) in enumerate(ineqs):
+        adj[a].append((b, k, 1))
+        adj[b].append((a, k, 0))
     dom0 = [full] * nf
+    touched = []
+    seen = bytearray(nf)
+    for a, b in ineqs:
+        if not seen[a]:
+            touched.append(a)
+            seen[a] = 1
+        if not seen[b]:
+            touched.append(b)
+            seen[b] = 1
     for i, g in enumerate(givens):
         if g:
             dom0[i] = 1 << (g - 1)
-    if ineqs:
-        # longest chains via Kahn topological order
-        indeg = [0] * nf
-        for a, b in ineqs:
-            indeg[b] += 1
-        order = []
-        stack = [i for i in range(nf) if indeg[i] == 0]
-        while stack:
-            i = stack.pop()
-            order.append(i)
-            for (j, smaller, _k) in ineqp[i]:
-                if smaller:
-                    indeg[j] -= 1
-                    if indeg[j] == 0:
-                        stack.append(j)
-        down = [0] * nf
-        up = [0] * nf
-        for i in order:
-            for (j, smaller, _k) in ineqp[i]:
-                if smaller and down[j] < down[i] + 1:
-                    down[j] = down[i] + 1
-        for i in reversed(order):
-            for (j, smaller, _k) in ineqp[i]:
-                if not smaller and up[j] < up[i] + 1:
-                    up[j] = up[i] + 1
-        for i in range(nf):
-            lo = down[i]
-            hi = n - 1 - up[i]
-            if lo or hi < n - 1:
-                dom0[i] &= ((1 << (hi + 1)) - 1) & ~((1 << lo) - 1)
-    stats = [0]
-    budget = [10 ** 9]
-    restart_idx = [0]
-    class _Restart(Exception):
-        pass
-    pc_tab = PC
-    bitv = BITV
-    bl = BL
-    sig_t = SIG
-    hi_t = HI
-    lo_t = LO
-
-    def make_counts(dom):
-        posm = [(1 << n) - 1] * (2 * n * n)
-        assigns = []
-        for i in range(nf):
-            d = dom[i]
-            if d == full:
-                continue
-            r = cell_row[i]
-            c = cell_col[i]
-            ru = r * n
-            cu = (n + c) * n
-            m = full & ~d
-            while m:
-                b = m & -m
-                m ^= b
-                v = bitv[b]
-                posm[ru + v] &= ~(1 << c)
-                posm[cu + v] &= ~(1 << r)
-        for k in range(2 * n * n):
-            if pc_tab[posm[k]] == 1:
-                u = k // n
-                v = k % n
-                pos = bitv[posm[k] & -posm[k]]
-                if u < n:
-                    assigns.append((u * n + pos, 1 << v))
-                else:
-                    assigns.append((pos * n + (u - n), 1 << v))
-        return posm, assigns
-
-    def propagate(dom, posm, queue, assign0=None, assigns0=None):
-        crow = cell_row
-        ccol = cell_col
-        n_l = n
-        nf_l = nf
-        bitv = BITV
-        pc_tab = PC
-        sig_t = SIG
-        hi_t = HI
-        lo_t = LO
-        ineqp_l = ineqp
-        units_l = units
-        inq = bytearray(nf_l)
-        stack = []
-        for c0 in queue:
-            if not inq[c0]:
-                stack.append(c0)
-                inq[c0] = 1
-        assign = []
-        if assign0 is not None:
-            assign.append(assign0)
-        if assigns0:
-            assign.extend(assigns0)
-        hilo = [-1] * nf_l
-        crow = cell_row
-        ccol = cell_col
-
-        def set_dom(cell, nd, dom=dom, posm=posm, stack=stack, assign=assign, inq=inq, crow=crow, ccol=ccol, bitv=bitv, pc_tab=pc_tab, w_unit=w_unit):
-            d = dom[cell]
-            if nd == d:
-                return True
-            if nd == 0:
-                return False
-            removed = d & ~nd
-            dom[cell] = nd
-            r = crow[cell]
-            c = ccol[cell]
-            ru = r * n
-            cu = (n_l + c) * n
-            m = removed
-            while m:
-                b = m & -m
-                m ^= b
-                v = bitv[b]
-                k = ru + v
-                posm[k] &= ~(1 << c)
-                ck = pc_tab[posm[k]]
-                if ck == 0:
-                    w_unit[r] += 1
-                    return False
-                if ck == 1:
-                    assign.append((r * n_l + bitv[posm[k] & -posm[k]], b))
-                k = cu + v
-                posm[k] &= ~(1 << r)
-                ck = pc_tab[posm[k]]
-                if ck == 0:
-                    w_unit[n + c] += 1
-                    return False
-                if ck == 1:
-                    assign.append((bitv[posm[k] & -posm[k]] * n_l + c, b))
-            if not inq[cell]:
-                stack.append(cell)
-                inq[cell] = 1
-            return True
-
-        def pairs_scan():
-            changed = False
-            for u in range(2 * n_l):
-                cells = units_l[u]
-                seen = []
-                for cell in cells:
-                    d = dom[cell]
-                    if d & (d - 1) and pc_tab[d] == 2:
-                        if d in seen:
-                            for cell2 in cells:
-                                d2 = dom[cell2]
-                                if d2 != d and d2 & d:
-                                    if not set_dom(cell2, d2 & ~d):
-                                        return None
-                                    changed = True
-                        else:
-                            seen.append(d)
-                base = u * n
-                groups = []
-                for v in range(n):
-                    if pc_tab[posm[base + v]] == 2:
-                        pm = posm[base + v]
-                        for gi in range(len(groups)):
-                            if groups[gi][0] == pm:
-                                groups[gi][1] |= 1 << v
-                                break
-                        else:
-                            groups.append([pm, 1 << v])
-                for pm, vmask in groups:
-                    if vmask & (vmask - 1):
-                        p = pm
-                        while p:
-                            b = p & -p
-                            p ^= b
-                            cell = cells[bitv[b]]
-                            nd = dom[cell] & vmask
-                            if nd != dom[cell]:
-                                if not set_dom(cell, nd):
-                                    return None
-                                changed = True
-            return changed
-
-        while True:
-            while stack or assign:
-                while assign:
-                    cell, bit = assign.pop()
-                    d = dom[cell]
-                    if d == bit:
-                        continue
-                    if not (d & bit):
-                        return False
-                    removed = d & ~bit
-                    dom[cell] = bit
-                    r = crow[cell]
-                    c = ccol[cell]
-                    ru = r * n
-                    cu = (n_l + c) * n
-                    m = removed
-                    while m:
-                        b = m & -m
-                        m ^= b
-                        v = bitv[b]
-                        k = ru + v
-                        posm[k] &= ~(1 << c)
-                        ck = pc_tab[posm[k]]
-                        if ck == 0:
-                            return False
-                        if ck == 1:
-                            assign.append((r * n_l + bitv[posm[k] & -posm[k]], b))
-                        k = cu + v
-                        posm[k] &= ~(1 << r)
-                        ck = pc_tab[posm[k]]
-                        if ck == 0:
-                            return False
-                        if ck == 1:
-                            assign.append((bitv[posm[k] & -posm[k]] * n_l + c, b))
-                    if not inq[cell]:
-                        stack.append(cell)
-                        inq[cell] = 1
-                if not stack:
-                    break
-                i = stack.pop()
-                inq[i] = 0
-                d = dom[i]
-                if d == 0:
-                    return False
-                if d & (d - 1) == 0:
-                    v = bitv[d]
-                    r = crow[i]
-                    c = ccol[i]
-                    pm = posm[r * n_l + v] & ~(1 << c)
-                    while pm:
-                        b = pm & -pm
-                        pm ^= b
-                        p = r * n_l + bitv[b]
-                        nd = dom[p] & ~d
-                        if nd == 0:
-                            return False
-                        dom[p] = nd
-                        k = r * n_l + v
-                        posm[k] &= ~b
-                        ck = pc_tab[posm[k]]
-                        if ck == 0:
-                            return False
-                        if ck == 1:
-                            assign.append((r * n_l + bitv[posm[k] & -posm[k]], d))
-                        pc_ = ccol[p]
-                        k = (n_l + pc_) * n_l + v
-                        posm[k] &= ~(1 << r)
-                        ck = pc_tab[posm[k]]
-                        if ck == 0:
-                            return False
-                        if ck == 1:
-                            assign.append((bitv[posm[k] & -posm[k]] * n_l + pc_, d))
-                        if not inq[p]:
-                            stack.append(p)
-                            inq[p] = 1
-                    pm = posm[(n_l + c) * n_l + v] & ~(1 << r)
-                    while pm:
-                        b = pm & -pm
-                        pm ^= b
-                        p = bitv[b] * n_l + c
-                        nd = dom[p] & ~d
-                        if nd == 0:
-                            return False
-                        dom[p] = nd
-                        k = (n_l + c) * n_l + v
-                        posm[k] &= ~b
-                        ck = pc_tab[posm[k]]
-                        if ck == 0:
-                            return False
-                        if ck == 1:
-                            assign.append((bitv[posm[k] & -posm[k]] * n_l + c, d))
-                        pr = crow[p]
-                        k = pr * n_l + v
-                        posm[k] &= ~(1 << c)
-                        ck = pc_tab[posm[k]]
-                        if ck == 0:
-                            return False
-                        if ck == 1:
-                            assign.append((pr * n_l + bitv[posm[k] & -posm[k]], d))
-                        if not inq[p]:
-                            stack.append(p)
-                            inq[p] = 1
-                sig = sig_t[d]
-                if sig != hilo[i]:
-                    hilo[i] = sig
-                    hi_i = hi_t[d]
-                    lo_i = lo_t[d]
-                    for (j, smaller, _k) in ineqp_l[i]:
-                        dj = dom[j]
-                        if smaller:
-                            nj = dj & ~((1 << (lo_i + 1)) - 1)
-                        else:
-                            nj = dj & ((1 << hi_i) - 1)
-                        if nj != dj:
-                            if nj == 0:
-                                w_ineq[_k] += 1
-                                return False
-                            removed = dj & ~nj
-                            dom[j] = nj
-                            rj = crow[j]
-                            cj = ccol[j]
-                            ru = rj * n
-                            cu = (n_l + cj) * n
-                            m = removed
-                            while m:
-                                b = m & -m
-                                m ^= b
-                                v = bitv[b]
-                                k = ru + v
-                                posm[k] &= ~(1 << cj)
-                                ck = pc_tab[posm[k]]
-                                if ck == 0:
-                                    return False
-                                if ck == 1:
-                                    assign.append((rj * n_l + bitv[posm[k] & -posm[k]], b))
-                                k = cu + v
-                                posm[k] &= ~(1 << rj)
-                                ck = pc_tab[posm[k]]
-                                if ck == 0:
-                                    return False
-                                if ck == 1:
-                                    assign.append((bitv[posm[k] & -posm[k]] * n_l + cj, b))
-                            if not inq[j]:
-                                stack.append(j)
-                                inq[j] = 1
-            if pairs_gate == 'never':
-                return True
-            if pairs_gate == 'minpc3':
-                has2 = False
-                for d in dom:
-                    if pc_tab[d] == 2:
-                        has2 = True
-                        break
-                if has2:
-                    return True
-            r = pairs_scan()
-            if r is None:
-                return False
-            if not r:
-                return True
-
-    def search(dom, posm, queue, assign0=None, assigns0=None):
-        stats[0] += 1
-        if stats[0] > budget[0]:
-            raise _Restart
-        pc_tab = PC
-        bitv = BITV
-        crow = cell_row
-        ccol = cell_col
-        ineqp_l = ineqp
-        n_l = n
-        nf_l = nf
-        if not propagate(dom, posm, queue, assign0=assign0, assigns0=assigns0):
-            return None
-        pcs = list(map(pc_tab.__getitem__, dom))
-        bestpc = 99
-        cand = []
-        open_cells = []
-        row_open = [0] * n_l
-        col_open = [0] * n_l
-        for i in range(nf_l):
-            pc = pcs[i]
-            if pc > 1:
-                row_open[crow[i]] += 1
-                col_open[ccol[i]] += 1
-                open_cells.append(i)
-                if pc < bestpc:
-                    bestpc = pc
-                    cand = [i]
-                elif pc == bestpc:
-                    cand.append(i)
-        if bestpc == 99:
-            return dom
-        if branch_mode == 'wdeg':
-            best = -1
-            bratio = 1e18
-            for i in range(nf_l):
-                pc = pcs[i]
-                if pc > 1:
-                    r = crow[i]
-                    c = ccol[i]
-                    deg = w_unit[r] + w_unit[n + c]
-                    for (j, _s, _k) in ineqp_l[i]:
-                        if pcs[j] > 1:
-                            deg += w_ineq[_k]
-                    ratio = pc / deg
-                    if ratio < bratio:
-                        bratio = ratio
-                        best = i
-        elif branch_mode == 'domdeg':
-            best = -1
-            bpc = 1
-            bdeg = 1
-            for i in open_cells:
-                pc = pcs[i]
-                deg = row_open[crow[i]] + col_open[ccol[i]] - 2
-                for (j, _s, _k) in ineqp_l[i]:
-                    if pcs[j] > 1:
-                        deg += 1
-                if best < 0 or pc * bdeg < bpc * deg:
-                    bpc = pc
-                    bdeg = deg
-                    best = i
-        else:
-            best = cand[0]
-            bd = -1
-            for i in cand:
-                s = row_open[cell_row[i]] + col_open[cell_col[i]]
-                if s > bd:
-                    bd = s
-                    best = i
-        ru = crow[best] * n
-        cu = (n_l + ccol[best]) * n
-        scored = []
-        d = dom[best]
-        while d:
-            bit = d & -d
-            d ^= bit
-            v = bitv[bit]
-            scored.append((pc_tab[posm[ru + v]] + pc_tab[posm[cu + v]], bit))
-        scored.sort()
-        if restart_idx[0] and len(scored) > 1:
-            k = restart_idx[0] % len(scored)
-            scored = scored[k:] + scored[:k]
-        if bestpc >= probe_pc:
-            probed = []
-            for _, bit in scored:
-                d2 = dom[:]
-                p2 = posm[:]
-                if propagate(d2, p2, [], assign0=(best, bit)):
-                    probed.append((sum(map(pc_tab.__getitem__, d2)), d2, p2))
-            if not probed:
-                return None
-            probed.sort(key=lambda x: -x[0])
-            for _, d2, p2 in probed:
-                r = search(d2, p2, [])
-                if r is not None:
-                    return r
-            return None
-        last = len(scored) - 1
-        for idx in range(len(scored)):
-            bit = scored[idx][1]
-            if idx == last:
-                return search(dom, posm, [], assign0=(best, bit))
-            d2 = dom[:]
-            p2 = posm[:]
-            r = search(d2, p2, [], assign0=(best, bit))
-            if r is not None:
-                return r
-        return None
-
-    posm0, assigns0 = make_counts(dom0)
-    queue0 = [i for i in range(nf) if dom0[i] != full or ineqp[i]]
-    if restarts:
-        sol = None
-        if propagate(dom0, posm0, queue0, assigns0=assigns0):
-            root_dom = dom0[:]
-            root_posm = posm0[:]
-            b = 80
-            while True:
-                stats[0] = 0
-                budget[0] = b
-                try:
-                    sol = search(root_dom[:], root_posm[:], [])
-                    break
-                except _Restart:
-                    restart_idx[0] += 1
-                    b = int(b * 1.6) + 1
-                    if b > 20000:
-                        budget[0] = 10 ** 9
-                        sol = search(root_dom[:], root_posm[:], [])
-                        break
-    else:
-        sol = search(dom0, posm0, queue0, assigns0=assigns0)
-    if sol is None:
+            touched.append(i)
+            seen[i] = 1
+    posm0 = [full] * (2 * n * n)
+    for i in touched:
+        _r, _c, ru, cu, cbit, rbit = INFO[i]
+        m = full & ~dom0[i]
+        while m:
+            b = m & -m
+            m ^= b
+            v = BV[b]
+            posm0[ru + v] &= cbit
+            posm0[cu + v] &= rbit
+    assigns0 = []
+    for k, pm in enumerate(posm0):
+        if PC[pm] == 1:
+            u, v = divmod(k, n)
+            pos = BV[pm & -pm]
+            assigns0.append((u * n + pos, 1 << v, u) if u < n else (pos * n + (u - n), 1 << v, u))
+    queue0 = touched
+    fail = [0]
+    P = (n, nf, adj, INFO, UNITS, BELOW, ABOVE, fail)
+    wu = [1] * (2 * n)
+    we = [1] * len(ineqs)
+    budget = [200]
+    attempt_nodes = [0]
+    S = (n, nf, ROW, COL, INFO, adj, wu, we, fail, budget, attempt_nodes, P)
+    if not _propagate(dom0, posm0, queue0, assigns0, True, P):
         sol = dom0
-    dig = ('', '1', '2', '3', '4', '5', '6', '7', '8')
+    else:
+        sol = _search(dom0[:], posm0[:], (), [], S)
+        if sol is _RESTART:
+            sol = None
+            if _probe(dom0, posm0, P, S):
+                budget[0] = 10 ** 9
+                attempt_nodes[0] = 0
+                sol = _search(dom0, posm0, (), [], S)
+        if sol is None:
+            sol = dom0
+    dig = "12345678"
     lines = []
     for r in range(n):
-        lines.append(' '.join(dig[bl[sol[r * n + c]]] for c in range(n)))
-    return '\n'.join(lines)
-
-
-def solve_all(data, **kw):
-    p = 0
-    t = data[p]
-    p += 1
-    out = []
-    for _ in range(t):
-        n = data[p]
-        k = data[p + 1]
-        p += 2
-        nn = n * n
-        givens = data[p:p + nn]
-        p += nn
-        ineqs = []
-        for _ in range(k):
-            ineqs.append((data[p] * n + data[p + 1], data[p + 2] * n + data[p + 3]))
-            p += 4
-        out.append(solve_puzzle(n, givens, ineqs, **kw))
-    return '\n'.join(out) + '\n'
+        lines.append(" ".join(dig[BV[sol[r * n + c]]] for c in range(n)))
+    return "\n".join(lines)
 
 
 def main():
-    ind = os.environ.get('MAKEFUN_INPUT_DIR', '/input')
-    outd = os.environ.get('MAKEFUN_OUTPUT_DIR', '/output')
+    ind = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    outd = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     name = None
     try:
         for fn in os.listdir(ind):
-            if fn.endswith('.in'):
+            if fn.endswith(".in"):
                 name = fn
                 break
     except OSError:
         name = None
     if name is None:
         data = list(map(int, sys.stdin.buffer.read().split()))
-        sys.stdout.write(solve_all(data))
-        return
-    with open(os.path.join(ind, name), 'rb') as f:
-        raw = f.read()
-    data = list(map(int, raw.split()))
-    text = solve_all(data)
-    with open(os.path.join(outd, name[:-3] + '.out'), 'w') as f:
-        f.write(text)
+        out = None
+    else:
+        with open(os.path.join(ind, name), "rb") as f:
+            data = list(map(int, f.read().split()))
+        out = os.path.join(outd, name[:-3] + ".out")
+    p = 1
+    parts = []
+    for _ in range(data[0]):
+        n = data[p]
+        k = data[p + 1]
+        p += 2
+        nn = n * n
+        givens = data[p:p + nn]
+        p += nn
+        ineqs = [(data[p + 4 * t] * n + data[p + 4 * t + 1], data[p + 4 * t + 2] * n + data[p + 4 * t + 3]) for t in range(k)]
+        p += 4 * k
+        parts.append(solve_puzzle(n, givens, ineqs))
+    text = "\n".join(parts) + "\n"
+    if out is None:
+        sys.stdout.write(text)
+    else:
+        with open(out, "w") as f:
+            f.write(text)
 
 
-main()
+if __name__ == "__main__":
+    main()
