@@ -1,700 +1,329 @@
-"""Futoshiki Blitz solver.
-
-Reads a batch of Futoshiki puzzles and writes the solved grids.
-
-Method: every cell keeps its possible values as a bitmask, and a flat
-counter array tracks, for each row/column unit and value, in how many
-cells of the unit the value is still possible.  Propagation is driven by
-a work stack: a cell reduced to one value removes that value from its row
-and column; each inequality ``a < b`` trims ``a`` to values below the
-largest value left for ``b`` and ``b`` to values above the smallest value
-left for ``a`` (so bounds travel through empty cells and along inequality
-chains); a counter dropping to one forces a hidden single; and naked
-pairs in a unit remove their two values from the unit's other cells.
-
-Search branches on the cell with the fewest remaining values (MRV, ties
-broken by dynamic degree), or, when no cell has only two values left, on
-a hidden pair (a value that fits in exactly two cells of a unit).  Values
-are tried least-constraining first.  A node-capped restart ladder with
-seeded randomisation guards against pathological puzzles: the seed is
-derived from the puzzle itself, so runs are deterministic.
-"""
-
 import os
 import sys
 
+# Futoshiki solver: all cell domains packed into one big int, 9 bits per cell
+# (bits 0..7 hold values 1..8, bit 8 is a SWAR guard). Propagation uses
+# whole-grid bit-parallel operations: naked-single elimination via row/column
+# union folds, inequality bound pruning via per-field min/max extraction, and
+# hidden singles via SWAR count folds. Search branches on the cell with the
+# fewest candidates (MRV), found with SWAR popcounts.
 
-class _Rng:
-    """Tiny deterministic PRNG (xorshift64*) for restart randomisation."""
-
-    __slots__ = ("state",)
-
-    def __init__(self, seed):
-        self.state = (seed * 0x9E3779B97F4A7C15 + 0x2545F4914F6CDD1D) \
-            & 0xFFFFFFFFFFFFFFFF or 0x9E3779B97F4A7C15
-
-    def _next(self):
-        x = self.state
-        x ^= x >> 12
-        x ^= (x << 25) & 0xFFFFFFFFFFFFFFFF
-        x ^= x >> 27
-        self.state = x
-        return (x * 0x2545F4914F6CDD1D) & 0xFFFFFFFFFFFFFFFF
-
-    def random(self):
-        return (self._next() >> 11) * (1.0 / 9007199254740992.0)
-
-    def choice(self, seq):
-        return seq[self._next() % len(seq)]
-
-POP = [bin(i).count("1") for i in range(256)]
-BITPOS = [0] * 129
-for _v in range(8):
-    BITPOS[1 << _v] = _v
-MAXPOS = [0] * 256
-for _i in range(1, 256):
-    MAXPOS[_i] = _i.bit_length() - 1
-
-NODES = [0]
-NODES_LIM = [10 ** 9]
-RAND = [None]
-ALTVAL = [0]
+_cache = {}
 
 
-class _Limit(Exception):
-    pass
-
-
-# Per-size static tables, built once and reused across the batch.
-_TABLES = {}
-
-
-def _tables(n):
-    tab = _TABLES.get(n)
-    if tab is not None:
-        return tab
-    peers = []
-    units = []
+def _consts(n):
+    c = _cache.get(n)
+    if c is not None:
+        return c
+    nf = n * n
+    ones = 0
+    for i in range(nf):
+        ones |= 1 << (9 * i)
+    guards = ones << 8
+    m = ones * 0xFF
+    fulln = ones * ((1 << n) - 1)
+    m1 = ones * 0x55
+    m2 = ones * 0x33
+    m3 = ones * 0x0F
+    fm = [0x1FF << (9 * i) for i in range(nf)]
+    firstcol9 = 0
+    firstcol_g = 0
+    firstrow9 = 0
+    firstrow_g = 0
     for r in range(n):
-        units.append(tuple(r * n + c for c in range(n)))
-    for c in range(n):
-        units.append(tuple(r * n + c for r in range(n)))
-    row_u = []
-    col_u = []
-    for r in range(n):
-        for c in range(n):
-            ps = [r * n + cc for cc in range(n) if cc != c]
-            ps += [rr * n + c for rr in range(n) if rr != r]
-            peers.append(tuple(ps))
-            row_u.append(r)
-            col_u.append(n + c)
-    full = (1 << n) - 1
-    # below[k]: values with index < k; above[k]: values with index > k;
-    # lowincl[k]: values with index <= k.
-    below = tuple((1 << k) - 1 for k in range(n))
-    above = tuple(full ^ ((1 << (k + 1)) - 1) for k in range(n))
-    lowincl = tuple((1 << (k + 1)) - 1 for k in range(n))
-    tab = (peers, tuple(units), row_u, col_u, full, below, above, lowincl)
-    _TABLES[n] = tab
-    return tab
+        firstcol9 |= 0x1FF << (9 * r * n)
+        firstcol_g |= 1 << (9 * r * n + 8)
+    for cc in range(n):
+        firstrow9 |= 0x1FF << (9 * cc)
+        firstrow_g |= 1 << (9 * cc + 8)
+    steps = []
+    s = 1
+    while s < n:
+        steps.append(s)
+        s <<= 1
+    rm = {}
+    lm = {}
+    cm = {}
+    um = {}
+    rmb = {}
+    cmb = {}
+    for s in steps:
+        a = b = d = e = f = g = 0
+        for i in range(nf):
+            r, cc = divmod(i, n)
+            if cc < n - s:
+                a |= 0x1FF << (9 * i)
+                f |= 0xF << (9 * i)
+            if cc >= s:
+                b |= 0x1FF << (9 * i)
+            if r < n - s:
+                d |= 0x1FF << (9 * i)
+                g |= 0xF << (9 * i)
+            if r >= s:
+                e |= 0x1FF << (9 * i)
+        rm[s] = a
+        lm[s] = b
+        cm[s] = d
+        um[s] = e
+        rmb[s] = f
+        cmb[s] = g
+    c = (ones, guards, m, fulln, m1, m2, m3, fm, firstcol9, firstcol_g,
+         firstrow9, firstrow_g, steps, rm, lm, cm, um, rmb, cmb)
+    _cache[n] = c
+    return c
 
 
-def _propagate(dom, cnt, stack, hqueue, ctx):
-    """Propagate to a fixed point; return False on a contradiction.
+def solve_puzzle(n, givens, ineqs):
+    (ones, guards, m, fulln, m1, m2, m3, fm, firstcol9, firstcol_g,
+     firstrow9, firstrow_g, steps, rm, lm, cm, um, rmb, cmb) = _consts(n)
+    shn = 9 * n
 
-    ``cnt[u * n + v]`` counts the cells of unit ``u`` that can still take
-    value ``v``; every domain shrink updates it inline (the repeated
-    blocks below), queueing a hidden single when a count reaches one and
-    failing when it reaches zero.  ``stack`` holds cells whose domain
-    just shrank; ``hqueue`` holds unit/value indices whose count is one.
-    """
-    peers, units, row_u, col_u, full, below, above, lowincl, greater, \
-        smaller, order, n, ncells, nunits = ctx
-    pop = POP
-    bitpos = BITPOS
-    maxpos = MAXPOS
-    inq = bytearray(ncells)
-    for cell in stack:
-        inq[cell] = 1
-    dirty = bytearray(nunits)
-    dlist = []
-    sappend = stack.append
-    happend = hqueue.append
-    dappend = dlist.append
-    for cell in stack:
-        ru = row_u[cell]
-        cu = col_u[cell]
-        if not dirty[ru]:
-            dirty[ru] = 1
-            dappend(ru)
-        if not dirty[cu]:
-            dirty[cu] = 1
-            dappend(cu)
-    while True:
-        while stack or hqueue:
-            while hqueue:
-                idx = hqueue.pop()
-                if cnt[idx] != 1:
-                    continue
-                u, v = divmod(idx, n)
-                bit = 1 << v
-                for cell in units[u]:
-                    if dom[cell] & bit:
-                        if dom[cell] != bit:
-                            od = dom[cell]
-                            dom[cell] = bit
-                            removed = od ^ bit
-                            ru = row_u[cell]
-                            cu = col_u[cell]
-                            if not dirty[ru]:
-                                dirty[ru] = 1
-                                dappend(ru)
-                            if not dirty[cu]:
-                                dirty[cu] = 1
-                                dappend(cu)
-                            br = ru * n
-                            bc = cu * n
-                            while removed:
-                                b = removed & -removed
-                                removed ^= b
-                                vv = bitpos[b]
-                                i = br + vv
-                                cnt[i] -= 1
-                                if cnt[i] == 0:
-                                    return False
-                                if cnt[i] == 1:
-                                    happend(i)
-                                i = bc + vv
-                                cnt[i] -= 1
-                                if cnt[i] == 0:
-                                    return False
-                                if cnt[i] == 1:
-                                    happend(i)
-                            if not inq[cell]:
-                                inq[cell] = 1
-                                sappend(cell)
-                        break
-            while stack:
-                cell = stack.pop()
-                inq[cell] = 0
-                d = dom[cell]
-                if d & (d - 1) == 0:
-                    # Singleton: its value leaves the row and the column.
-                    vv = bitpos[d]
-                    for p in peers[cell]:
-                        pd = dom[p]
-                        if pd & d:
-                            nd = pd ^ d
-                            if nd == 0:
-                                return False
-                            dom[p] = nd
-                            ru = row_u[p]
-                            cu = col_u[p]
-                            if not dirty[ru]:
-                                dirty[ru] = 1
-                                dappend(ru)
-                            if not dirty[cu]:
-                                dirty[cu] = 1
-                                dappend(cu)
-                            i = ru * n + vv
-                            cnt[i] -= 1
-                            if cnt[i] == 0:
-                                return False
-                            if cnt[i] == 1:
-                                happend(i)
-                            i = cu * n + vv
-                            cnt[i] -= 1
-                            if cnt[i] == 0:
-                                return False
-                            if cnt[i] == 1:
-                                happend(i)
-                            if not inq[p]:
-                                inq[p] = 1
-                                sappend(p)
-                gt = greater[cell]
-                if gt:
-                    # cell < b: b must exceed the smallest value of cell.
-                    allowed = above[bitpos[d & -d]]
-                    for b in gt:
-                        bd = dom[b]
-                        if bd & ~allowed:
-                            nd = bd & allowed
-                            if nd == 0:
-                                return False
-                            dom[b] = nd
-                            removed = bd ^ nd
-                            ru = row_u[b]
-                            cu = col_u[b]
-                            if not dirty[ru]:
-                                dirty[ru] = 1
-                                dappend(ru)
-                            if not dirty[cu]:
-                                dirty[cu] = 1
-                                dappend(cu)
-                            br = ru * n
-                            bc = cu * n
-                            while removed:
-                                bb = removed & -removed
-                                removed ^= bb
-                                vv = bitpos[bb]
-                                i = br + vv
-                                cnt[i] -= 1
-                                if cnt[i] == 0:
-                                    return False
-                                if cnt[i] == 1:
-                                    happend(i)
-                                i = bc + vv
-                                cnt[i] -= 1
-                                if cnt[i] == 0:
-                                    return False
-                                if cnt[i] == 1:
-                                    happend(i)
-                            if not inq[b]:
-                                inq[b] = 1
-                                sappend(b)
-                sm = smaller[cell]
-                if sm:
-                    # c < cell: c must stay below the largest value.
-                    allowed = below[maxpos[d]]
-                    for c in sm:
-                        cd = dom[c]
-                        if cd & ~allowed:
-                            nd = cd & allowed
-                            if nd == 0:
-                                return False
-                            dom[c] = nd
-                            removed = cd ^ nd
-                            ru = row_u[c]
-                            cu = col_u[c]
-                            if not dirty[ru]:
-                                dirty[ru] = 1
-                                dappend(ru)
-                            if not dirty[cu]:
-                                dirty[cu] = 1
-                                dappend(cu)
-                            br = ru * n
-                            bc = cu * n
-                            while removed:
-                                bb = removed & -removed
-                                removed ^= bb
-                                vv = bitpos[bb]
-                                i = br + vv
-                                cnt[i] -= 1
-                                if cnt[i] == 0:
-                                    return False
-                                if cnt[i] == 1:
-                                    happend(i)
-                                i = bc + vv
-                                cnt[i] -= 1
-                                if cnt[i] == 0:
-                                    return False
-                                if cnt[i] == 1:
-                                    happend(i)
-                            if not inq[c]:
-                                inq[c] = 1
-                                sappend(c)
-        if not dlist:
-            return True
-        # Naked pairs in units touched since the last pair pass.
-        todo = dlist[:]
-        for u in todo:
-            dirty[u] = 0
-        dlist.clear()
-        changed = False
-        for u in todo:
-            unit = units[u]
-            twos = []
-            for cell in unit:
-                d = dom[cell]
-                if pop[d] == 2:
-                    twos.append((d, cell))
-            if len(twos) < 2:
-                continue
-            for i in range(len(twos)):
-                mi, a = twos[i]
-                for j in range(i + 1, len(twos)):
-                    mj, b = twos[j]
-                    if mi != mj:
-                        continue
-                    for cell in unit:
-                        if cell == a or cell == b:
-                            continue
-                        d = dom[cell]
-                        if d & mi:
-                            nd = d & ~mi
-                            if nd == 0:
-                                return False
-                            dom[cell] = nd
-                            removed = d ^ nd
-                            ru = row_u[cell]
-                            cu = col_u[cell]
-                            if not dirty[ru]:
-                                dirty[ru] = 1
-                                dappend(ru)
-                            if not dirty[cu]:
-                                dirty[cu] = 1
-                                dappend(cu)
-                            br = ru * n
-                            bc = cu * n
-                            while removed:
-                                bb = removed & -removed
-                                removed ^= bb
-                                vv = bitpos[bb]
-                                ii = br + vv
-                                cnt[ii] -= 1
-                                if cnt[ii] == 0:
-                                    return False
-                                if cnt[ii] == 1:
-                                    happend(ii)
-                                ii = bc + vv
-                                cnt[ii] -= 1
-                                if cnt[ii] == 0:
-                                    return False
-                                if cnt[ii] == 1:
-                                    happend(ii)
-                            if not inq[cell]:
-                                inq[cell] = 1
-                                sappend(cell)
-                            changed = True
-        if not changed:
-            return True
-
-
-def _pick(dom, ctx):
-    """MRV cell: fewest values left, ties by dynamic degree."""
-    order = ctx[10]
-    peers = ctx[0]
-    greater = ctx[8]
-    smaller = ctx[9]
-    pop = POP
-    best_pop = 99
-    cands = []
-    for cell in order:
-        p = pop[dom[cell]]
-        if 1 < p < best_pop:
-            best_pop = p
-            cands = [cell]
-        elif p == best_pop and p > 1:
-            cands.append(cell)
-    if not cands:
-        return -1, 0
-    if len(cands) == 1:
-        return cands[0], best_pop
-    if RAND[0] is not None:
-        return RAND[0].choice(cands), best_pop
-    best = -1
-    best_deg = -1
-    for cell in cands:
-        deg = 0
-        for pp in peers[cell]:
-            if pop[dom[pp]] > 1:
-                deg += 1
-        for b in greater[cell]:
-            if pop[dom[b]] > 1:
-                deg += 2
-        for c in smaller[cell]:
-            if pop[dom[c]] > 1:
-                deg += 2
-        if deg > best_deg:
-            best_deg = deg
-            best = cell
-    return best, best_pop
-
-
-def _hidden_pair(dom, cnt, ctx):
-    """A value fitting in exactly two cells of a unit, as (cell, bit)."""
-    units = ctx[1]
-    n = ctx[11]
-    if RAND[0] is not None:
-        hits = [idx for idx, c in enumerate(cnt) if c == 2]
-        if not hits:
-            return None
-        idx = RAND[0].choice(hits)
-        u, v = divmod(idx, n)
-        bit = 1 << v
-        for cell in units[u]:
-            if dom[cell] & bit:
-                return cell, bit
-        return None
-    for idx, c in enumerate(cnt):
-        if c == 2:
-            u, v = divmod(idx, n)
-            bit = 1 << v
-            for cell in units[u]:
-                if dom[cell] & bit:
-                    return cell, bit
-    return None
-
-
-def _ordered_bits(dom, cell, ctx):
-    """Candidate values, least constraining first (ties: larger first)."""
-    peers = ctx[0]
-    above = ctx[6]
-    lowincl = ctx[7]
-    greater = ctx[8]
-    smaller = ctx[9]
-    pop = POP
-    bitpos = BITPOS
-    d = dom[cell]
-    scored = []
-    rng = RAND[0]
-    if ALTVAL[0]:
-        gt_dom = [dom[b] for b in greater[cell]]
-        sm_dom = [dom[c] for c in smaller[cell]]
-        while d:
-            bit = d & -d
-            d ^= bit
-            v = bitpos[bit]
-            peer_cnt = 0
-            for pp in peers[cell]:
-                if dom[pp] & bit:
-                    peer_cnt += 1
-            killed = 0
-            hasv = 0
-            li = lowincl[v]
-            av = above[v]
-            for x in gt_dom:
-                killed += pop[x & li]
-            for x in sm_dom:
-                killed += pop[x & av]
-                hasv += (x >> v) & 1
-            sc = 2 * peer_cnt + killed + hasv
-            if rng is not None:
-                sc += rng.random() * 2.0
-            scored.append((sc, -bit, bit))
-    else:
-        while d:
-            bit = d & -d
-            d ^= bit
-            peer_cnt = 0
-            for pp in peers[cell]:
-                if dom[pp] & bit:
-                    peer_cnt += 1
-            sc = peer_cnt
-            if rng is not None:
-                sc += rng.random() * 2.0
-            scored.append((sc, -bit, bit))
-    scored.sort()
-    return [b for _, _, b in scored]
-
-
-def _assign(dom, cnt, cell, bit, ctx):
-    """Copy state with ``cell`` set to ``bit``; None if a count hits 0."""
-    row_u = ctx[2]
-    col_u = ctx[3]
-    n = ctx[11]
-    nd = dom[:]
-    ncnt = cnt[:]
-    removed = nd[cell] ^ bit
-    nd[cell] = bit
-    ru = row_u[cell]
-    cu = col_u[cell]
-    hq = []
-    bitpos = BITPOS
-    br = ru * n
-    bc = cu * n
-    while removed:
-        b = removed & -removed
-        removed ^= b
-        v = bitpos[b]
-        i = br + v
-        ncnt[i] -= 1
-        if ncnt[i] == 0:
-            return None
-        if ncnt[i] == 1:
-            hq.append(i)
-        i = bc + v
-        ncnt[i] -= 1
-        if ncnt[i] == 0:
-            return None
-        if ncnt[i] == 1:
-            hq.append(i)
-    return nd, ncnt, [cell], hq
-
-
-def _remove(dom, cnt, cell, bit, ctx):
-    """Copy state with ``bit`` removed from ``cell``; None if impossible."""
-    row_u = ctx[2]
-    col_u = ctx[3]
-    n = ctx[11]
-    nd = dom[:]
-    ncnt = cnt[:]
-    nd[cell] &= ~bit
-    if nd[cell] == 0:
-        return None
-    ru = row_u[cell]
-    cu = col_u[cell]
-    hq = []
-    v = BITPOS[bit]
-    i = ru * n + v
-    ncnt[i] -= 1
-    if ncnt[i] == 0:
-        return None
-    if ncnt[i] == 1:
-        hq.append(i)
-    i = cu * n + v
-    ncnt[i] -= 1
-    if ncnt[i] == 0:
-        return None
-    if ncnt[i] == 1:
-        hq.append(i)
-    return nd, ncnt, [cell], hq
-
-
-def _search(dom, cnt, stack, hq, ctx):
-    NODES[0] += 1
-    if NODES[0] > NODES_LIM[0]:
-        raise _Limit()
-    if not _propagate(dom, cnt, stack, hq, ctx):
-        return None
-    cell, minpop = _pick(dom, ctx)
-    if cell < 0:
-        return dom
-    if minpop > 2:
-        hp = _hidden_pair(dom, cnt, ctx)
-        if hp is not None:
-            hcell, hbit = hp
-            a = _assign(dom, cnt, hcell, hbit, ctx)
-            if a is not None:
-                res = _search(a[0], a[1], a[2], a[3], ctx)
-                if res is not None:
-                    return res
-            r = _remove(dom, cnt, hcell, hbit, ctx)
-            if r is not None:
-                return _search(r[0], r[1], r[2], r[3], ctx)
-            return None
-    for bit in _ordered_bits(dom, cell, ctx):
-        a = _assign(dom, cnt, cell, bit, ctx)
-        if a is None:
-            continue
-        res = _search(a[0], a[1], a[2], a[3], ctx)
-        if res is not None:
-            return res
-    return None
-
-
-def _fresh(n, givens, ineqs):
-    peers, units, row_u, col_u, full, below, above, lowincl = _tables(n)
-    ncells = n * n
-    greater = [[] for _ in range(ncells)]
-    smaller = [[] for _ in range(ncells)]
-    seen = set()
+    ma = mc = me = mg = 0
+    extra = []
     for a, b in ineqs:
-        key = a * 64 + b
-        if key in seen or a == b:
-            continue
-        seen.add(key)
-        greater[a].append(b)
-        smaller[b].append(a)
-    greater = [tuple(g) for g in greater]
-    smaller = [tuple(s) for s in smaller]
-    deg = [len(greater[c]) + len(smaller[c]) for c in range(ncells)]
-    order = tuple(sorted(range(ncells), key=deg.__getitem__, reverse=True))
-    ctx = (peers, units, row_u, col_u, full, below, above, lowincl,
-           greater, smaller, order, n, ncells, 2 * n)
-    dom = [full] * ncells
-    for i, v in enumerate(givens):
-        if v:
-            dom[i] = 1 << (v - 1)
-    cnt = [0] * (2 * n * n)
-    bitpos = BITPOS
-    for cell in range(ncells):
-        d = dom[cell]
-        ru = row_u[cell] * n
-        cu = col_u[cell] * n
-        while d:
-            b = d & -d
-            d ^= b
-            v = bitpos[b]
-            cnt[ru + v] += 1
-            cnt[cu + v] += 1
-    hq = [i for i, c in enumerate(cnt) if c == 1]
-    return dom, cnt, list(range(ncells)), hq, ctx
+        if b == a + 1 and a % n != n - 1:
+            ma |= fm[a]
+        elif a == b + 1 and b % n != n - 1:
+            mc |= fm[a]
+        elif b == a + n:
+            me |= fm[a]
+        elif a == b + n:
+            mg |= fm[a]
+        else:
+            extra.append((a, b))
+    mb = ma << 9
+    md = mc >> 9
+    mf = me << shn
+    mh = mg >> shn
+
+    d0 = fulln
+    for i, g in enumerate(givens):
+        if g:
+            d0 = (d0 & ~fm[i]) | (1 << (9 * i + g - 1))
+
+    def row_bcast(sv):
+        u = sv
+        for s in steps:
+            u |= (u >> (9 * s)) & rm[s]
+        u &= firstcol9
+        for s in steps:
+            u |= (u << (9 * s)) & lm[s]
+        return u
+
+    def col_bcast(sv):
+        u = sv
+        for s in steps:
+            u |= (u >> (shn * s)) & cm[s]
+        u &= firstrow9
+        for s in steps:
+            u |= (u << (shn * s)) & um[s]
+        return u
+
+    def naked(d):
+        t = (d | guards) - ones
+        nz = t & ~d & guards
+        if nz != guards:
+            return None
+        has2 = d & t
+        has2nz = ((has2 | guards) - ones) & ~has2 & guards
+        sing_g = nz & ~has2nz
+        sing_full = sing_g - (sing_g >> 8)
+        sv = d & sing_full
+        ur = row_bcast(sv)
+        uc = col_bcast(sv)
+        sc = sv.bit_count()
+        if (ur & firstcol9).bit_count() != sc:
+            return None
+        if (uc & firstrow9).bit_count() != sc:
+            return None
+        d &= ~((ur | uc) & ~sing_full)
+        t = (d | guards) - ones
+        if t & ~d & guards != guards:
+            return None
+        return d
+
+    def ineq(d):
+        x = d
+        x = (x | (x >> 1)) & m
+        x = (x | (x >> 2)) & m
+        x = (x | (x >> 4)) & m
+        hi = x & ~(x >> 1) & m
+        t = (d | guards) - ones
+        lo = d & ~t & m
+        below = ((hi | guards) - ones) & m
+        above = m & ~(lo | (((lo | guards) - ones) & m))
+        if ma:
+            d &= ~ma | (below >> 9)
+            d &= ~mb | (above << 9)
+        if mc:
+            d &= ~mc | (below << 9)
+            d &= ~md | (above >> 9)
+        if me:
+            d &= ~me | (below >> shn)
+            d &= ~mf | (above << shn)
+        if mg:
+            d &= ~mg | (below << shn)
+            d &= ~mh | (above >> shn)
+        t = (d | guards) - ones
+        if t & ~d & guards != guards:
+            return None
+        for a, b in extra:
+            da = (d >> (9 * a)) & 0xFF
+            db = (d >> (9 * b)) & 0xFF
+            na = da & ((1 << (db.bit_length() - 1)) - 1)
+            nb = db & ~((1 << ((da & -da).bit_length())) - 1) & 0xFF
+            if na == 0 or nb == 0:
+                return None
+            if na != da:
+                d = (d & ~fm[a]) | (na << (9 * a))
+            if nb != db:
+                d = (d & ~fm[b]) | (nb << (9 * b))
+        return d
+
+    def hidden(d):
+        for v in range(n):
+            bv = (d >> v) & ones
+            # rows
+            x = bv
+            for s in steps:
+                x += (x >> (9 * s)) & rmb[s]
+            xc = x & firstcol9
+            nz = ((xc | guards) - ones) & ~xc & guards
+            if firstcol_g & ~nz:
+                return None
+            t2 = xc ^ ones
+            nz2 = ((t2 | guards) - ones) & ~t2 & guards
+            eq1 = firstcol_g & ~nz2
+            if eq1:
+                full = eq1 - (eq1 >> 8)
+                for s in steps:
+                    full |= (full << (9 * s)) & lm[s]
+                h = ((bv << 8) - bv) & full
+                d = (d & ~h) | ((ones << v) & h)
+                bv = (d >> v) & ones
+            # columns
+            x = bv
+            for s in steps:
+                x += (x >> (shn * s)) & cmb[s]
+            xc = x & firstrow9
+            nz = ((xc | guards) - ones) & ~xc & guards
+            if firstrow_g & ~nz:
+                return None
+            t2 = xc ^ ones
+            nz2 = ((t2 | guards) - ones) & ~t2 & guards
+            eq1 = firstrow_g & ~nz2
+            if eq1:
+                full = eq1 - (eq1 >> 8)
+                for s in steps:
+                    full |= (full << (shn * s)) & um[s]
+                h = ((bv << 8) - bv) & full
+                d = (d & ~h) | ((ones << v) & h)
+        return d
+
+    def propagate(d):
+        while True:
+            while True:
+                prev = d
+                d = naked(d)
+                if d is None:
+                    return None
+                d = ineq(d)
+                if d is None:
+                    return None
+                if d == prev:
+                    break
+            d2 = hidden(d)
+            if d2 is None:
+                return None
+            if d2 == d:
+                return d
+            d = d2
+
+    def search(d):
+        d = propagate(d)
+        if d is None:
+            return None
+        pc = d - ((d >> 1) & m1)
+        pc = (pc & m2) + ((pc >> 2) & m2)
+        pc = (pc + (pc >> 4)) & m3
+        t = pc ^ ones
+        nz = ((t | guards) - ones) & ~t & guards
+        if nz == 0:
+            return d
+        cell = -1
+        for k in range(2, n + 1):
+            t = pc ^ (ones * k)
+            nz = ((t | guards) - ones) & ~t & guards
+            eq = guards & ~nz
+            if eq:
+                cell = ((eq & -eq).bit_length() - 9) // 9
+                break
+        sh = 9 * cell
+        dom = (d >> sh) & 0xFF
+        base = d & ~fm[cell]
+        while dom:
+            bit = dom & -dom
+            dom ^= bit
+            r = search(base | (bit << sh))
+            if r is not None:
+                return r
+        return None
+
+    sol = search(d0)
+    if sol is None:
+        sol = d0
+    dig = ('', '1', '2', '3', '4', '5', '6', '7', '8')
+    lines = []
+    for r in range(n):
+        row = []
+        for cc in range(n):
+            f = (sol >> (9 * (r * n + cc))) & 0xFF
+            row.append(dig[f.bit_length()])
+        lines.append(' '.join(row))
+    return '\n'.join(lines)
 
 
-def _solve_one(n, givens, ineqs):
-    # Restart ladder: main ordering, alternate ordering, then seeded
-    # randomised restarts, then the main ordering without a cap.  The
-    # seed comes from the puzzle, so every run behaves identically.
-    seed = (n * 1000003
-            + sum((i + 1) * v for i, v in enumerate(givens))
-            + sum((a + 1) * (b + 3) for a, b in ineqs)) & 0xFFFFFFFF
-    for cap, alt, rseed in ((2500, 0, None), (2500, 1, None),
-                            (1000, 0, seed + 1), (2000, 0, seed + 2),
-                            (4000, 0, seed + 3), (8000, 0, seed + 4)):
-        NODES[0] = 0
-        NODES_LIM[0] = cap
-        ALTVAL[0] = alt
-        RAND[0] = None if rseed is None else _Rng(rseed)
-        dom, cnt, stack, hq, ctx = _fresh(n, givens, ineqs)
-        try:
-            return _search(dom, cnt, stack, hq, ctx)
-        except _Limit:
-            pass
-    NODES[0] = 0
-    NODES_LIM[0] = 10 ** 9
-    ALTVAL[0] = 0
-    RAND[0] = None
-    dom, cnt, stack, hq, ctx = _fresh(n, givens, ineqs)
-    return _search(dom, cnt, stack, hq, ctx)
-
-
-def _solve_batch(data):
-    nums = list(map(int, data.split()))
-    if not nums:
-        return b""
-    pos = 0
-    t = nums[pos]
-    pos += 1
-    out_lines = []
-    digits = ("1", "2", "3", "4", "5", "6", "7", "8")
+def solve_all(data):
+    p = 0
+    t = data[p]
+    p += 1
+    out = []
     for _ in range(t):
-        n = nums[pos]
-        k = nums[pos + 1]
-        pos += 2
-        ncells = n * n
-        givens = nums[pos:pos + ncells]
-        pos += ncells
+        n = data[p]
+        k = data[p + 1]
+        p += 2
+        nn = n * n
+        givens = data[p:p + nn]
+        p += nn
         ineqs = []
         for _ in range(k):
-            r1 = nums[pos]
-            c1 = nums[pos + 1]
-            r2 = nums[pos + 2]
-            c2 = nums[pos + 3]
-            pos += 4
-            ineqs.append((r1 * n + c1, r2 * n + c2))
-        sol = _solve_one(n, givens, ineqs)
-        # Every puzzle has exactly one solution; sol is never None here.
-        for r in range(n):
-            base = r * n
-            out_lines.append(
-                " ".join(digits[sol[base + c].bit_length() - 1] for c in range(n))
-            )
-    return ("\n".join(out_lines) + "\n").encode()
+            ineqs.append((data[p] * n + data[p + 1], data[p + 2] * n + data[p + 3]))
+            p += 4
+        out.append(solve_puzzle(n, givens, ineqs))
+    return '\n'.join(out) + '\n'
 
 
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-    in_path = None
-    if os.path.isdir(in_dir):
-        for name in sorted(os.listdir(in_dir)):
-            if name.endswith(".in"):
-                in_path = os.path.join(in_dir, name)
+    ind = os.environ.get('MAKEFUN_INPUT_DIR', '/input')
+    outd = os.environ.get('MAKEFUN_OUTPUT_DIR', '/output')
+    name = None
+    try:
+        for fn in os.listdir(ind):
+            if fn.endswith('.in'):
+                name = fn
                 break
-    if in_path is not None:
-        with open(in_path, "rb") as fh:
-            data = fh.read()
-        result = _solve_batch(data)
-        os.makedirs(out_dir, exist_ok=True)
-        out_name = os.path.basename(in_path)[:-3] + ".out"
-        with open(os.path.join(out_dir, out_name), "wb") as fh:
-            fh.write(result)
-    else:
-        data = sys.stdin.buffer.read()
-        if data:
-            sys.stdout.buffer.write(_solve_batch(data))
+    except OSError:
+        name = None
+    if name is None:
+        data = list(map(int, sys.stdin.buffer.read().split()))
+        sys.stdout.write(solve_all(data))
+        return
+    with open(os.path.join(ind, name), 'rb') as f:
+        raw = f.read()
+    data = list(map(int, raw.split()))
+    text = solve_all(data)
+    with open(os.path.join(outd, name[:-3] + '.out'), 'w') as f:
+        f.write(text)
 
 
-if __name__ == "__main__":
-    main()
+main()
